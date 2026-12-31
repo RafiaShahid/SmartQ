@@ -1,0 +1,172 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function userExists() {
+      return signedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    // Admin owns the org whose ID matches their uid
+    function isAdminOf(orgId) {
+      return userExists() &&
+        request.auth.uid == orgId &&
+        userData().role == 'admin' &&
+        userData().status == 'approved';
+    }
+
+    // Checks admin role using post-batch state (for signup batch)
+    function isAdminAfter(orgId) {
+      return signedIn() &&
+        request.auth.uid == orgId &&
+        getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    // Approved staff or admin belonging to orgId
+    function isMemberOf(orgId) {
+      return userExists() &&
+        userData().orgId == orgId &&
+        userData().status == 'approved' &&
+        userData().role in ['staff', 'admin'];
+    }
+
+    // User profiles and staff requests
+    match /users/{uid} {
+      allow read: if signedIn() && (
+        request.auth.uid == uid ||
+        (resource.data.role == 'staff' && isAdminOf(resource.data.orgId))
+      );
+
+      allow create: if signedIn() && request.auth.uid == uid && (
+        (request.resource.data.role == 'customer' &&
+          request.resource.data.status == 'approved' &&
+          request.resource.data.orgId == '') ||
+        (request.resource.data.role == 'admin' &&
+          request.resource.data.status == 'approved' &&
+          request.resource.data.orgId == uid) ||
+        (request.resource.data.role == 'staff' &&
+          request.resource.data.status == 'pending' &&
+          (request.resource.data.orgId == '' ||
+            exists(/databases/$(database)/documents/orgs/$(request.resource.data.orgId))))
+      );
+
+      allow update: if signedIn() && (
+        // Org admin approves or rejects staff requests for their org
+        (resource.data.role == 'staff' &&
+          isAdminOf(resource.data.orgId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+          request.resource.data.status in ['approved', 'rejected']) ||
+        // Pending or rejected staff selects or changes their org
+        (request.auth.uid == uid &&
+          resource.data.role == 'staff' &&
+          resource.data.status in ['pending', 'rejected'] &&
+          request.resource.data.role == 'staff' &&
+          request.resource.data.status == 'pending' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['orgId', 'status']) &&
+          (request.resource.data.orgId == '' ||
+            exists(/databases/$(database)/documents/orgs/$(request.resource.data.orgId))))
+      );
+
+      allow delete: if false;
+    }
+
+    // Organizations (readable only when signed in)
+    match /orgs/{orgId} {
+      allow read: if signedIn();
+      allow create: if isAdminAfter(orgId);
+      allow update, delete: if isAdminOf(orgId);
+
+      // Services inside an organization
+      match /services/{serviceId} {
+        allow read: if signedIn();
+        allow create: if isAdminOf(orgId) || isAdminAfter(orgId);
+        allow update, delete: if isAdminOf(orgId);
+      }
+
+      // Cafe menu items (base64 photos stored in Firestore doc)
+      match /menu/{itemId} {
+        allow read: if signedIn();
+        allow create, update, delete: if isAdminOf(orgId);
+      }
+    }
+
+    // Daily queues
+    match /queues/{queueId} {
+      allow read: if signedIn();
+      allow create: if signedIn() &&
+        request.resource.data.last == 1 &&
+        request.resource.data.serving == 0 &&
+        request.resource.data.paused == false;
+      allow update: if signedIn() && (
+        isMemberOf(resource.data.orgId) ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['last', 'waiting']) &&
+          request.resource.data.orgId == resource.data.orgId &&
+          request.resource.data.serviceId == resource.data.serviceId &&
+          (request.resource.data.last == resource.data.last ||
+            request.resource.data.last == resource.data.last + 1))
+      );
+      allow delete: if false;
+    }
+
+    // Tokens (supports cafe orderStage and createdAt timestamp)
+    match /tokens/{tokenId} {
+      allow read: if signedIn() && (
+      // Allow get when doc does not exist yet (needed for booking transaction)
+      allow get: if signedIn() && (
+        resource == null ||
+        resource.data.uid == request.auth.uid ||
+        isMemberOf(resource.data.orgId)
+      );
+      allow list: if signedIn() && (
+        resource.data.uid == request.auth.uid ||
+        isMemberOf(resource.data.orgId)
+      );
+      allow create: if signedIn() &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.status == 'waiting' &&
+        (!('orderStage' in request.resource.data) ||
+          request.resource.data.orderStage == 'generated');
+      allow update: if signedIn() && (
+        (isMemberOf(resource.data.orgId) &&
+          (!('orderStage' in request.resource.data) ||
+            request.resource.data.orderStage in ['generated', 'accepted', 'preparing', 'ready']) &&
+          request.resource.data.status in ['waiting', 'serving', 'done', 'skipped', 'cancelled']) ||
+        (resource.data.uid == request.auth.uid &&
+          resource.data.status == 'waiting' &&
+          request.resource.data.status == 'cancelled' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']))
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])) ||
+        // Allow re-booking same-day token after previous one was cancelled, skipped, or done
+        (resource.data.uid == request.auth.uid &&
+          resource.data.status in ['cancelled', 'skipped', 'done'] &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.status == 'waiting' &&
+          (!('orderStage' in request.resource.data) ||
+            request.resource.data.orderStage == 'generated'))
+      );
+      allow delete: if false;
+    }
+
+    // In-app notifications (created by org staff/admin, read by owner)
+    match /notifications/{notifId} {
+      allow read: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if isMemberOf(request.resource.data.orgId);
+      allow update: if signedIn() && (
+        (resource.data.uid == request.auth.uid &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) &&
+          request.resource.data.read == true) ||
+        isMemberOf(resource.data.orgId)
+      );
+      allow delete: if false;
+    }
+  }
+}

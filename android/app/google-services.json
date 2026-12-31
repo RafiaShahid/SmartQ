@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "3449382025",
+    "project_id": "smartq-f5ba1",
+    "storage_bucket": "smartq-f5ba1.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:3449382025:android:9369b9d36ae18c6e225258",
+        "android_client_info": {
+          "package_name": "com.example.smartq"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBuxI1Wi5tIXagf1QsUmGHFMiY4xoPiJR8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
